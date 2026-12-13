@@ -140,6 +140,44 @@ UPDATE_PACKAGE "luci-app-bandix" "timsaya/luci-app-bandix" "main"
 UPDATE_PACKAGE "luci-app-igmpproxy" "xiaren2/luci-app-igmp" "main"
 UPDATE_PACKAGE "luci-app-vantage" "https://github.com/anothaDev/luci-theme-vantage.git" "main" "pkg"
 
+# 修复 openwrt-bandix 上游 Makefile 的 null 版本号
+# 上游用 update.sh 抓 GitHub API 自动填版本，被限流时 jq 取到字符串 "null"，
+# 于是 PKG_VERSION / RUST_BANDIX_VERSION 被写成 null，下载地址变成
+# bandix-null-xxx.tar.gz → 404。这里按最新 release 把版本号补回来，
+# 并把 PKG_HASH 改成 skip（上游哈希只在作者跑脚本时才更新，版本一变就对不上）。
+##########################################
+BANDIX_MK="package/openwrt-bandix/openwrt-bandix/Makefile"
+BANDIX_FALLBACK_VER="0.12.12"   # API 拿不到版本号时回退到这个版本
+if [ -f "$BANDIX_MK" ]; then
+	BANDIX_CUR_VER=$(sed -n 's/^RUST_BANDIX_VERSION:=//p' "$BANDIX_MK")
+
+	# 上游版本号正常（如 0.12.12）就什么都不改，保留它自己的版本与哈希
+	if ! [[ "$BANDIX_CUR_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+		BANDIX_AUTH=()
+		if [ -n "$GITHUB_TOKEN" ]; then
+			# 带上 token 可以避开 API 限流，这正是上游写成 null 的起因
+			BANDIX_AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")
+		fi
+
+		BANDIX_VER=$(curl -fsSL --retry 3 "${BANDIX_AUTH[@]}" \
+			https://api.github.com/repos/timsaya/bandix/releases/latest 2>/dev/null |
+			grep -m1 '"tag_name"' | cut -d'"' -f4 | sed 's/^v//') || true
+
+		# 只接受 0.12.12 这种真实版本号，null / 空 / API 报错一律回退
+		if ! [[ "$BANDIX_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+			echo "⚠️ 获取 bandix 版本号失败，回退到 $BANDIX_FALLBACK_VER"
+			BANDIX_VER="$BANDIX_FALLBACK_VER"
+		fi
+
+		sed -i "s|^PKG_VERSION:=.*|PKG_VERSION:=$BANDIX_VER|" "$BANDIX_MK"
+		sed -i "s|^RUST_BANDIX_VERSION:=.*|RUST_BANDIX_VERSION:=$BANDIX_VER|" "$BANDIX_MK"
+		sed -i 's|^[[:space:]]*PKG_HASH:=.*|\tPKG_HASH:=skip|' "$BANDIX_MK"
+
+		echo "✅ openwrt-bandix 版本号被上游写坏（$BANDIX_CUR_VER），已修正为 $BANDIX_VER"
+		grep -E '^(PKG_VERSION|RUST_BANDIX_VERSION):=' "$BANDIX_MK"
+	fi
+fi
+########
 # Configuration lines to append to .config
 provided_config_lines=(
   # "CONFIG_PACKAGE_luci-app-zerotier=y"
