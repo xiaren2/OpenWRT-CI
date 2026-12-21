@@ -50,26 +50,96 @@ UPDATE_PACKAGE() {
 #######################################
 WRT_IP="192.168.68.1"
 WRT_NAME="OWRT"
-WRT_WIFI="OWRT"
+#无线默认值：三个频段分别命名，密码统一
+WRT_SSID_24="OWRT"      # 2.4G
+WRT_SSID_58="OWRT-5G1"  # 5.8G（5G 高频段，信道 >= 100）
+WRT_SSID_52="OWRT-5G2"  # 5.2G（5G 低频段，信道 < 100）
+WRT_WORD="12345678"
 #修改immortalwrt.lan关联IP
 sed -i "s/192\.168\.[0-9]*\.[0-9]*/$WRT_IP/g" $(find ./feeds/luci/modules/luci-mod-system/ -type f -name "flash.js")
 
-WIFI_SH=$(find ./target/linux/{mediatek/filogic,qualcommax}/base-files/etc/uci-defaults/ -type f -name "*set-wireless.sh")
+WIFI_SH=$(find ./target/linux/{mediatek/filogic,qualcommax}/base-files/etc/uci-defaults/ \
+	-type f -name "*set-wireless.sh" -print -quit 2>/dev/null)
 WIFI_UC="./package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc"
-if [ -f "$WIFI_SH" ]; then
-	#修改WIFI名称
-	sed -i "s/BASE_SSID='.*'/BASE_SSID='$WRT_SSID'/g" $WIFI_SH
-	#修改WIFI密码
-	sed -i "s/BASE_WORD='.*'/BASE_WORD='$WRT_WORD'/g" $WIFI_SH
-elif [ -f "$WIFI_UC" ]; then
-	#修改WIFI名称
-	sed -i "s/ssid='.*'/ssid='$WRT_SSID'/g" $WIFI_UC
-	#修改WIFI密码
-#	sed -i "s/key='.*'/key='$WRT_WORD'/g" $WIFI_UC
-	#修改WIFI地区
-	#sed -i "s/country='.*'/country='CN'/g" $WIFI_UC
-	#修改WIFI加密
-	#sed -i "s/encryption='.*'/encryption='psk2+ccmp'/g" $WIFI_UC
+
+# 分支一：老式 uci-defaults 脚本（只有单 SSID/单密码，取 2.4G 的名字作为默认 SSID）
+if [ -n "$WIFI_SH" ] && [ -f "$WIFI_SH" ]; then
+	sed -i "s/BASE_SSID='[^']*'/BASE_SSID='$WRT_SSID_24'/g" "$WIFI_SH"
+	sed -i "s/BASE_WORD='[^']*'/BASE_WORD='$WRT_WORD'/g" "$WIFI_SH"
+	echo "✅ $WIFI_SH 默认 SSID/密码已改为 $WRT_SSID_24 / $WRT_WORD"
+fi
+
+# 分支二：ucode 版无线生成器（qualcommax 等），按频段/信道区分 SSID
+if [ -f "$WIFI_UC" ]; then
+	WRT_SSID_24="$WRT_SSID_24" WRT_SSID_58="$WRT_SSID_58" \
+	WRT_SSID_52="$WRT_SSID_52" WRT_WORD="$WRT_WORD" \
+	python3 - "$WIFI_UC" << 'PY_WIFI'
+import os, re, sys
+from pathlib import Path
+
+S24 = os.environ['WRT_SSID_24']
+S58 = os.environ['WRT_SSID_58']
+S52 = os.environ['WRT_SSID_52']
+WORD = os.environ['WRT_WORD']
+
+uc = Path(sys.argv[1])
+raw = uc.read_bytes()
+has_bom = raw.startswith(b'\xef\xbb\xbf')
+txt = raw.decode('utf-8-sig')
+orig = txt
+
+# 1) 在界面生成逻辑里按频段算出 SSID：5G 用信道区分 5.2G / 5.8G
+anchor = "let sae = ap_defaults && band_name == '6G';"
+m = re.search(r'^([ \t]*)' + re.escape(anchor), txt, re.M)
+if not m:
+    m = re.search(r'^([ \t]*)let sae =', txt, re.M)
+if not m:
+    sys.exit("ERROR: mac80211.uc 找不到 sae/band_name 锚点，无法注入按频段 SSID")
+
+if 'custom_ssid' not in txt:
+    ind = m.group(1)
+    ch = "rband.default_channel ?? band.default_channel ?? 0" if 'rband' in txt \
+         else "band.default_channel ?? 0"
+    inject = (
+        f"{ind}let first_ch = {ch};\n"
+        f"{ind}let custom_ssid = (band_name == '5G') ? ((first_ch >= 100) ? '{S58}' : '{S52}') : '{S24}';\n"
+    )
+    txt = txt[:m.start()] + inject + txt[m.start():]
+
+# 2) wifi-iface 段：SSID 用上面的 custom_ssid，加密固定 psk2+ccmp，密码统一
+mi = re.search(r"set_section\(iface, 'wifi-iface', \{\n(.*?)\n([ \t]*)\}\);", txt, re.S)
+if not mi:
+    sys.exit("ERROR: mac80211.uc 找不到 wifi-iface 段，无法写入 SSID/密码")
+
+block = mi.group(1)
+new = re.sub(r"(?m)^([ \t]*)ssid: [^\n]*$",
+             lambda mm: f"{mm.group(1)}ssid: custom_ssid,", block, count=1)
+new = re.sub(r"(?m)^([ \t]*)encryption: [^\n]*$",
+             lambda mm: f"{mm.group(1)}encryption: 'psk2+ccmp',", new, count=1)
+new = re.sub(r"(?m)^([ \t]*)ieee80211w: [^\n]*$",
+             lambda mm: f"{mm.group(1)}ieee80211w: null,", new, count=1)
+
+# key 可能与 disabled 写在同一行，先按同行形式替换，失败再按整行替换
+key_new = re.sub(r"key:\s*[^\n]*?,\s*disabled:", "key: '%s', disabled:" % WORD, new, count=1)
+if key_new == new:
+    key_new = re.sub(r"(?m)^([ \t]*)key: [^\n]*$",
+                     lambda mm: f"{mm.group(1)}key: '{WORD}',", new, count=1)
+new = key_new
+
+if 'ssid: custom_ssid' not in new:
+    sys.exit("ERROR: wifi-iface 段里没找到 ssid 字段，注入失败")
+
+txt = txt[:mi.start(1)] + new + txt[mi.end(1):]
+if txt != orig:
+    uc.write_bytes(txt.encode('utf-8-sig' if has_bom else 'utf-8'))
+print("mac80211.uc patched")
+PY_WIFI
+
+	if grep -q "ssid: custom_ssid" "$WIFI_UC" && grep -q "key: '$WRT_WORD'" "$WIFI_UC"; then
+		echo "✅ 无线默认值已写入：2.4G=$WRT_SSID_24  5.2G=$WRT_SSID_52  5.8G=$WRT_SSID_58  密码=$WRT_WORD"
+	else
+		echo "⚠️ 无线默认值注入未生效，请检查 mac80211.uc 结构"
+	fi
 fi
 
 CFG_FILE="./package/base-files/files/bin/config_generate"
